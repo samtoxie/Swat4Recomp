@@ -22,9 +22,10 @@ The game folder is never written to. Settings, logs and saves go to `$SWAT4_DATA
 ## Status
 - Dedicated server: starts, loads a map, runs a match loop and answers status queries.
   No player has connected yet.
-- Client: intro videos, main menu and the Instant Action mission work, with sound, mouse and keyboard.
-  Walking, turning and shooting were tested by script. Other missions, saving, settings changes and
-  multiplayer were not.
+- The Stetchkov Syndicate: the first mission (FunTime Amusements) works fully, played from start to finish.
+  No other mission has been tested end to end yet.
+- Intro videos, menus, briefing, speech, sound, mouse and keyboard work. Multiplayer is untested.
+- The original SWAT 4 campaign has its own program, which is not supported yet.
 - Speed: about 50 fps at 800x600 in the opening scene of Instant Action, limited by one CPU core.
 
 ## Tests
