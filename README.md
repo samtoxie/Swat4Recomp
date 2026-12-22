@@ -75,3 +75,8 @@ plays input, `SWAT4_SHOT=<dir>` saves frames, `SWAT4_NO_GRAB=1` leaves the mouse
 - DllMain is not called for thread attach/detach.
 - Host faults (null dereference) are reported, not delivered to the guest as SEH exceptions.
 - fild/fistp of 64-bit integers above 2^53 lose precision; 24-bit x87 precision mode is ignored.
+
+## License
+The code in this repository is licensed under the GNU General Public License, version 3; see `LICENSE`.
+It does not cover SWAT 4 itself. The translated game files in `build/` are derived from the original
+game: do not share them.
