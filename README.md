@@ -26,7 +26,8 @@ The game folder is never written to. Settings, logs and saves go to `$SWAT4_DATA
   No other mission has been tested end to end yet.
 - Intro videos, menus, briefing, speech, sound, mouse and keyboard work. Multiplayer is untested.
 - The original SWAT 4 campaign has its own program, which is not supported yet.
-- Speed: about 50 fps at 800x600 in the opening scene of Instant Action, limited by one CPU core.
+- Speed: 104 to 192 fps at 1920x1080 in the opening of the first mission, on one test PC. Firefights and
+  other busy scenes have not been measured.
 
 ## Tests
     tests/diff/run.sh        # same program under Wine and recompiled, output must match
