@@ -1,0 +1,13 @@
+[package]
+name = "runtime"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "swat4"
+path = "src/main.rs"
+
+[dependencies]
+abi = { path = "../abi" }
+pe = { path = "../pe" }
+libc = "0.2"

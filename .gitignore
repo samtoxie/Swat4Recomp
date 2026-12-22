@@ -1,0 +1,7 @@
+/target
+/build
+# Copyrighted game data: never commit
+/SWAT 4
+/third_party
+# Crash dumps: contain game memory
+/core.*

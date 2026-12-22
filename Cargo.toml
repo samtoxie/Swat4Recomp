@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["crates/abi", "crates/pe", "crates/recomp", "crates/runtime"]
+
+[profile.dev]
+opt-level = 1
