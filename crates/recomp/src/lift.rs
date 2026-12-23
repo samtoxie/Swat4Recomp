@@ -873,9 +873,15 @@ impl Lifter<'_, '_> {
             M::Cbw => { let v = self.read_reg(Register::AL)?; let v = self.b.ins().sextend(I16, v); self.write_reg(Register::AX, v)?; }
             M::Bswap => { let v = self.read(i, 0)?; let v = self.b.ins().bswap(v); self.write_reg(i.op0_register(), v)?; }
             M::Bt | M::Bts | M::Btr | M::Btc => {
-                // Memory with a register index addresses beyond the operand.
-                if i.op0_kind() == OpKind::Memory && i.op1_kind() == OpKind::Register { return Err(Unsupported); }
-                let p = self.place(i, 0)?;
+                let mut p = self.place(i, 0)?;
+                // With a register index, memory is a bit string: the signed index picks the word too.
+                if let (Place::Mem(a, t), OpKind::Register) = (p, i.op1_kind()) {
+                    let n = self.read(i, 1)?;
+                    let n = if t == I32 { n } else { self.b.ins().sextend(I32, n) };
+                    let word = self.b.ins().sshr_imm_u(n, t.bits().trailing_zeros() as i64);
+                    let off = self.b.ins().ishl_imm_u(word, t.bytes().trailing_zeros() as i64);
+                    p = Place::Mem(self.b.ins().iadd(a, off), t);
+                }
                 let x = self.get(p)?;
                 let t = self.b.func.dfg.value_type(x);
                 let n = self.read(i, 1)?;

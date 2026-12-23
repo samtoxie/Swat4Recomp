@@ -13,6 +13,8 @@ Dedicated server, by hand:
     target/release/recomp "$SYS" build/server modules-server.txt
     target/release/swat4  "$SYS" build/server
 
+Join a server by address with `./play.sh 192.168.1.10:10480`. Servers use UDP ports 10480 to 10483.
+
 Needs Rust, SDL3, OpenAL Soft, a Vulkan driver and `ffmpeg` (for the videos). `build-dxvk.sh` also
 needs git, meson, ninja and glslang, once.
 
@@ -27,11 +29,12 @@ the original 4:3 ones. A picture with another shape than the screen gets black b
     SWAT4_RESOLUTIONS=0 ./play.sh    # the game's original list
 
 ## Status
-- Dedicated server: starts, loads a map, runs a match loop and answers status queries.
-  No player has connected yet.
+- Multiplayer, tested offline on one PC: joining a dedicated server by address or from the LAN list, hosting
+  from the game, two full rounds with a map change, and starting a co-op mission with three players.
+  Not tested: shooting other players, the internet server list, and playing with the original Windows version.
 - The Stetchkov Syndicate: the first mission (FunTime Amusements) works fully, played from start to finish.
   No other mission has been tested end to end yet.
-- Intro videos, menus, briefing, speech, sound, mouse and keyboard work. Multiplayer is untested.
+- Intro videos, menus, briefing, speech, sound, mouse and keyboard work.
 - The original SWAT 4 campaign has its own program, which is not supported yet.
 - Speed: 104 to 192 fps at 1920x1080 in the opening of the first mission, on one test PC. Firefights and
   other busy scenes have not been measured.
@@ -39,6 +42,7 @@ the original 4:3 ones. A picture with another shape than the screen gets black b
 ## Tests
     tests/diff/run.sh        # same program under Wine and recompiled, output must match
     tests/server.sh          # start the server offline and query it
+    tests/multiplayer.sh 45 2 # server plus two clients that join it, offline
     tests/boot.sh 25         # boot the client off-screen and silent; frames go to build/shots-boot
     tests/wayland.sh 20      # the same, full screen in a private headless KWin session (SCREEN=2560x1080 sets its size)
     cargo test --release     # resolution list, black bars and mouse positions

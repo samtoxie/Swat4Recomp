@@ -16,6 +16,7 @@ CRT(void *, memmove, (void *, const void *, size_t))
 CRT(void *, memset, (void *, int, size_t))
 CRT(int, memcmp, (const void *, const void *, size_t))
 CRT(char *, strstr, (const char *, const char *))
+CRT(size_t, strcspn, (const char *, const char *)) CRT(size_t, strspn, (const char *, const char *)) CRT(char *, strpbrk, (const char *, const char *))
 CRT(int, toupper, (int))
 CRT(int, isalpha, (int))
 CRT(int, rand, (void))
@@ -42,6 +43,19 @@ static int __cdecl cmp(const void *a, const void *b) { int x = *(const int *)a, 
 /* Every ALU op with its flags, straight from the hardware definition. */
 #define OP2(ins) { unsigned r = a, f; __asm__ volatile(ins " %2,%0\n pushfl\n popl %1" : "+r"(r), "=r"(f) : "r"(b) : "cc"); acc = acc * 31 + r; acc = acc * 31 + (f & 0x8c5); }
 #define SH(ins, sz, mask) { unsigned r = a, f; __asm__ volatile("xorl %%eax,%%eax\n" ins " %%cl,%" sz "0\n pushfl\n popl %1" : "+q"(r), "=r"(f) : "c"(b) : "cc", "eax"); acc = acc * 31 + r; acc = acc * 31 + (f & (mask)); }
+/* Bit strings in memory: a register index reaches beyond the operand, in both directions. */
+#define BIT(ins, T, c) { T n = (T)((int)(rnd() % 512) - 256); unsigned char f; __asm__ volatile(ins " %2,%1\n setc %0" : "=q"(f), "+m"(*(T *)(m + 32)) : c(n) : "cc", "memory"); acc = acc * 31 + f; }
+static void bitstrings(void) {
+    static unsigned char m[72]; unsigned acc = 0; int k;
+    for (k = 0; k < 72; k++) m[k] = (unsigned char)rnd();
+    for (k = 0; k < 5000; k++) {
+        BIT("btl", int, "r") BIT("btsl", int, "r") BIT("btrl", int, "r") BIT("btcl", int, "r")
+        BIT("btw", short, "r") BIT("btsw", short, "r") BIT("btrw", short, "r") BIT("btcw", short, "r")
+    }
+    for (k = 0; k < 72; k++) acc = acc * 31 + m[k];
+    p_printf("bit strings %08x\n", acc);
+    p_printf("spans %d %d %d %s\n", (int)p_strcspn("map name\\key", "\\/"), (int)p_strcspn("none", "xyz"), (int)p_strspn("aabbcd", "ab"), p_strpbrk("host:port", ":;"));
+}
 static void alu(void) {
     unsigned acc = 0; int k;
     for (k = 0; k < 20000; k++) {
@@ -219,10 +233,10 @@ static void files(void) {
 void __cdecl start(void) {
     crt = LoadLibraryA("msvcr71.dll");
 #define N(n) p_##n = need(crt, #n);
-    N(printf) N(sprintf) N(sscanf) N(strtod) N(strtol) N(qsort) N(malloc) N(realloc) N(free) N(memmove) N(memset) N(memcmp) N(strstr) N(toupper)
+    N(printf) N(sprintf) N(sscanf) N(strtod) N(strtol) N(qsort) N(malloc) N(realloc) N(free) N(memmove) N(memset) N(memcmp) N(strstr) N(toupper) N(strcspn) N(strspn) N(strpbrk)
     N(isalpha) N(rand) N(srand) N(longjmp) N(fflush) N(sin) N(cos) N(tan) N(atan2) N(exp) N(log) N(pow) N(sqrt) N(fmod) N(floor) N(ceil) N(atan) N(exit)
     p_printf("start\n");
-    alu(); crtests(); math(); exceptions(); seh(); threads(); files();
+    alu(); bitstrings(); crtests(); math(); exceptions(); seh(); threads(); files();
     core = LoadLibraryA("Core.dll");
     p_printf("core %d\n", core != 0);
     if (core) corelib();
