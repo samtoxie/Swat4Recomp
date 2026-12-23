@@ -149,6 +149,19 @@ fn copy(from: &str, to: &str, keep: bool) -> Result<(), u32> {
 }
 fn done(c: &Cpu, r: Result<(), u32>) -> HostResult { Ok(match r { Ok(()) => 1, Err(e) => { set_error(c, e); 0 } }) }
 
+/// The client reads its list of screen resolutions from SwatGame.int; it gets one that fits the displays.
+/// The files on disk stay as they are.
+fn adjusted(path: &Path, f: File) -> std::io::Result<File> {
+    let client = crate::loader::process().modules.iter().any(|m| m.name.eq_ignore_ascii_case("Swat4X.exe"));
+    if !client || !path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SwatGame.int")) { return Ok(f); }
+    let Some(new) = crate::d3d9::menu_resolutions(&fs::read(path)?) else { return Ok(f) };
+    use std::os::fd::FromRawFd;
+    // SAFETY: a new descriptor that nothing else owns.
+    let mut m = match unsafe { libc::memfd_create(c"SwatGame.int".as_ptr(), libc::MFD_CLOEXEC) } { -1 => return Ok(f), fd => unsafe { File::from_raw_fd(fd) } };
+    m.write_all(&new)?;
+    m.rewind()?;
+    Ok(m)
+}
 fn create_file(c: &mut Cpu, a: &[u32], wide: bool) -> HostResult {
     let name = text(a[0], wide);
     let (write, how) = (a[1] & 0x4000_0000 != 0 || a[1] & 0x1000_0000 != 0, a[4]);
@@ -169,7 +182,7 @@ fn create_file(c: &mut Cpu, a: &[u32], wide: bool) -> HostResult {
             Ok(p) => { let r = OpenOptions::new().read(true).write(true).create(true).truncate(truncate).open(p); changed(); r }
             Err(e) => return fail(e),
         }
-    } else { File::open(found.as_ref().unwrap()) };
+    } else { File::open(found.as_ref().unwrap()).and_then(|f| adjusted(found.as_ref().unwrap(), f)) };
     match r {
         Ok(f) => { set_error(c, if found.is_some() && matches!(how, 2 | 4) { 183 } else { 0 }); Ok(sync::add(Object::File(Mutex::new(f)))) }
         Err(_) => fail(5),

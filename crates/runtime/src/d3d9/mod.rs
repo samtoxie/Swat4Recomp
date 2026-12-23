@@ -241,19 +241,52 @@ pub fn name(va: u32) -> Option<String> {
     Some(format!("{}::{}", i.0, i.1.get(((va >> 4) & 0xff) as usize)?.name))
 }
 
-/// Full screen is a scaled borderless window, so any common size up to the desktop's works.
-fn modes() -> &'static [(u32, u32)] {
-    static M: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
-    M.get_or_init(|| {
-        let d = desktop();
-        let mut v: Vec<_> = [(640, 480), (800, 600), (1024, 768), (1152, 864), (1280, 720), (1280, 960), (1280, 1024), (1366, 768), (1600, 900),
-            (1600, 1200), (1680, 1050), (1920, 1080), (1920, 1200), (2560, 1080), (2560, 1440), (3440, 1440), (3840, 2160)]
-            .into_iter().filter(|m| m.0 <= d.0 && m.1 <= d.1 && *m != d).collect();
-        v.push(d);
-        v
-    })
+/// Common screen sizes. Ultrawide ones only count on a display at least that wide in shape.
+const SIZES: [(u32, u32); 19] = [(640, 480), (800, 600), (1024, 768), (1152, 864), (1280, 720), (1280, 960), (1280, 1024), (1366, 768), (1600, 900),
+    (1600, 1200), (1680, 1050), (1920, 1080), (1920, 1200), (2560, 1080), (2560, 1440), (3440, 1440), (3840, 1600), (3840, 2160), (5120, 1440)];
+fn is_wide(m: (u32, u32)) -> bool { m.0 * 9 >= m.1 * 16 - 16 }
+fn is_ultrawide(m: (u32, u32)) -> bool { m.0 * 2 > m.1 * 4 }
+/// Full screen is a scaled borderless window, so any common size that fits a display works.
+fn sizes(displays: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut v: Vec<_> = SIZES.into_iter().filter(|&m| displays.iter().any(|&d| m.0 <= d.0 && m.1 <= d.1 && (!is_ultrawide(m) || is_ultrawide(d)))).collect();
+    // The primary display's own size comes last: the game may take the last mode as the best.
+    for d in displays.iter().rev() { v.retain(|m| m != d); v.push(*d); }
+    v
 }
-fn desktop() -> (u32, u32) { sdl::desktop().filter(|d| d.0 >= 640 && d.1 >= 480).unwrap_or((1920, 1080)) }
+/// What the video settings offer: the displays' own sizes, 16:9 and wider, then the game's original 4:3 ones.
+fn menu(displays: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let all = sizes(displays);
+    let mut v: Vec<_> = displays.to_vec();
+    v.extend(all.iter().rev().filter(|&&m| is_wide(m)));
+    v.extend(all.iter().rev().filter(|&&m| matches!(m, (1600, 1200) | (1280, 1024) | (1024, 768) | (800, 600))));
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|m| seen.insert(*m));
+    v
+}
+fn displays() -> Vec<(u32, u32)> {
+    let mut v = sdl::displays();
+    v.retain(|d| d.0 >= 640 && d.1 >= 480);
+    if v.is_empty() { v.push((1920, 1080)); }
+    v
+}
+fn modes() -> &'static [(u32, u32)] { static M: OnceLock<Vec<(u32, u32)>> = OnceLock::new(); M.get_or_init(|| sizes(&displays())) }
+fn desktop() -> (u32, u32) { displays()[0] }
+
+/// The game's text file that lists the resolutions of the video settings, with ours instead.
+/// None leaves it alone. SWAT4_RESOLUTIONS=0 keeps the original list.
+pub fn menu_resolutions(text: &[u8]) -> Option<Vec<u8>> {
+    if std::env::var("SWAT4_RESOLUTIONS").is_ok_and(|v| v == "0") { return None; }
+    const KEY: &[u8] = b"\nScreenResolutionChoices=(";
+    let start = text.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
+    let end = start + text[start..].iter().position(|&b| b == b')')?;
+    sdl::init().ok()?;
+    let list = menu(&displays()).iter().map(|m| format!("\"{}x{}\"", m.0, m.1)).collect::<Vec<_>>().join(",");
+    eprintln!("[d3d9] resolutions in the menu: {list}");
+    Some([&text[..start], list.as_bytes(), &text[end..]].concat())
+}
+
+/// Size of the picture the device presents.
+static BACK_BUFFER: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 /// Size of the last device in full screen, which is what the game believes the display uses.
 static FULL_SIZE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
@@ -307,6 +340,7 @@ unsafe fn invoke(c: &mut Cpu, kind: usize, m: usize, method: &Method, full: &[u3
             let hr = vcall(host, m, &[a[0] as u64, a[1] as u64, win, a[3] as u64, pp.as_mut_ptr() as u64, &mut dev as *mut u64 as u64]);
             if hr == 0 && full { crate::win32::user32::fill_screen(c, if a[2] != 0 { a[2] } else { read(a[4] + 28) }, pp[0], pp[1]); }
             eprintln!("[d3d9] device {}x{} format {} fullscreen {full}: {hr:#x}, game window {:?}", pp[0], pp[1], pp[2], crate::win32::user32::client_size(a[2]));
+            if hr == 0 { *BACK_BUFFER.lock().unwrap() = Some((pp[0], pp[1])); }
             guest_present(a[4], &pp);
             write(a[5], if hr == 0 { wrap(DEVICE, dev) } else { 0 });
             return hr;
@@ -316,6 +350,7 @@ unsafe fn invoke(c: &mut Cpu, kind: usize, m: usize, method: &Method, full: &[u3
             let hr = vcall(host, m, &[pp.as_mut_ptr() as u64]);
             if hr == 0 && full { crate::win32::user32::fill_screen(c, sdl::first_window().map_or(0, |w| w.0), pp[0], pp[1]); }
             eprintln!("[d3d9] reset {}x{} fullscreen {full}: {hr:#x}", pp[0], pp[1]);
+            if hr == 0 { *BACK_BUFFER.lock().unwrap() = Some((pp[0], pp[1])); }
             guest_present(a[0], &pp);
             return hr;
         }
@@ -338,7 +373,16 @@ unsafe fn invoke(c: &mut Cpu, kind: usize, m: usize, method: &Method, full: &[u3
             write(a[0], [h[0], h[1], h[2], h[3], h[4], h[5], h[6], sdl::guest_window(h[8] as u64 | (h[9] as u64) << 32), h[10], h[11], h[12], h[13], h[14], h[15]]);
             return hr;
         }
-        (DEVICE, "Present") => { shot::before_present(host); }
+        (DEVICE, "Present") => {
+            shot::before_present(host);
+            // Only the main window with the whole picture; the game has no other.
+            if a[..3] == [0; 3] {
+                let size = BACK_BUFFER.lock().unwrap().unwrap_or((0, 0));
+                if let Some(to) = sdl::picture(size.0 as i32, size.1 as i32) {
+                    return vcall(host, m, &[0, to.as_ptr() as u64, 0, 0]);
+                }
+            }
+        }
         (DEVICE, "Clear") => {
             type Clear = unsafe extern "C" fn(u64, u32, u64, u32, u32, f32, u32) -> u32;
             let f = std::mem::transmute::<*const c_void, Clear>(*(*(host as *const *const *const c_void)).add(m));
@@ -376,4 +420,20 @@ unsafe fn invoke(c: &mut Cpu, kind: usize, m: usize, method: &Method, full: &[u3
     if out_at != 0 && hr as i32 >= 0 && method.name.starts_with("Create") { state(|s| s.forget_contents(out)); }
     if out_at != 0 { write(out_at, if hr as i32 >= 0 { wrap(method.out.expect("typed out argument"), out) } else { 0 }); }
     hr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn menus_follow_the_displays() {
+        assert_eq!(menu(&[(1920, 1080)]), [(1920, 1080), (1600, 900), (1366, 768), (1280, 720), (1280, 1024), (1024, 768), (800, 600)]);
+        assert_eq!(menu(&[(2560, 1080)])[..3], [(2560, 1080), (1920, 1080), (1600, 900)]);
+        assert_eq!(menu(&[(1920, 1080), (2560, 1080)])[..2], [(1920, 1080), (2560, 1080)]);
+        assert!(!menu(&[(3840, 2160)]).contains(&(2560, 1080)));
+        assert!(menu(&[(3440, 1440)]).contains(&(2560, 1080)));
+        assert_eq!(menu(&[(2560, 1600)])[0], (2560, 1600));
+        // Everything offered is a mode the game can find.
+        for d in [(1920, 1080), (2560, 1080), (5120, 1440), (1366, 768)] { let s = sizes(&[d]); assert!(menu(&[d]).iter().all(|m| s.contains(m))); assert_eq!(*s.last().unwrap(), d); }
+    }
 }

@@ -19,6 +19,13 @@ needs git, meson, ninja and glslang, once.
 The game folder is never written to. Settings, logs and saves go to `$SWAT4_DATA`
 (default `~/.local/share/swatrecomp`), layered over the original files.
 
+## Resolutions
+The video settings list your displays' own sizes (ultrawide included), the common 16:9 sizes that fit, and
+the original 4:3 ones. A picture with another shape than the screen gets black bars.
+
+    SWAT4_STRETCH=1 ./play.sh        # stretch the picture instead
+    SWAT4_RESOLUTIONS=0 ./play.sh    # the game's original list
+
 ## Status
 - Dedicated server: starts, loads a map, runs a match loop and answers status queries.
   No player has connected yet.
@@ -33,7 +40,8 @@ The game folder is never written to. Settings, logs and saves go to `$SWAT4_DATA
     tests/diff/run.sh        # same program under Wine and recompiled, output must match
     tests/server.sh          # start the server offline and query it
     tests/boot.sh 25         # boot the client off-screen and silent; frames go to build/shots-boot
-    tests/wayland.sh 20      # the same, full screen in a private headless KWin session
+    tests/wayland.sh 20      # the same, full screen in a private headless KWin session (SCREEN=2560x1080 sets its size)
+    cargo test --release     # resolution list, black bars and mouse positions
     tests/showlog.sh         # newest engine log of a run
     tools/missing.sh         # Windows functions the game imports that are not implemented
 
@@ -69,7 +77,7 @@ plays input, `SWAT4_SHOT=<dir>` saves frames, `SWAT4_NO_GRAB=1` leaves the mouse
 
 ## Known gaps
 - Reaching any missing Windows function stops the game with its name.
-- Full screen is a borderless window; the picture is stretched to it, so pick a resolution with your screen's shape.
+- Full screen is a borderless window that the picture is scaled into; the display's own mode never changes.
 - Only the main window is shown. Message boxes print to the terminal, modal dialogs are skipped, gdi32 draws nothing.
 - No clipboard, game controllers, voice chat capture or gamma control. Losing focus does not pause the game.
 - The registry is empty at start and not saved. Dialog templates are not parsed.

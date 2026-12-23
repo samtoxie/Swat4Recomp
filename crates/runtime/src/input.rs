@@ -118,8 +118,8 @@ pub fn pump() {
         let u = |at: usize| u32::from_ne_bytes(e[at..at + 4].try_into().unwrap());
         let f = |at: usize| f32::from_ne_bytes(e[at..at + 4].try_into().unwrap());
         if u(0) == 0x100 { continue; } // SDL_QUIT follows the window's own close event
-        let Some((hwnd, scale)) = sdl::event_window(u(16)) else { continue };
-        let pos = |x: f32, y: f32| ((x * scale.0) as i32, (y * scale.1) as i32);
+        let Some((hwnd, map)) = sdl::event_window(u(16)) else { continue };
+        let pos = |x: f32, y: f32| map.to_guest(x, y);
         match u(0) {
             0x300 | 0x301 => key(hwnd, u(24), e[36] != 0, e[37] != 0),
             0x303 => {
@@ -130,7 +130,7 @@ pub fn pump() {
                 // A captured pointer has no position of its own; the game's cursor moves by the deltas.
                 let (mut x, mut y) = pos(f(28), f(32));
                 if sdl::grabbed() {
-                    let (at, d) = (user32::cursor(hwnd), pos(f(36), f(40)));
+                    let (at, d) = (user32::cursor(hwnd), ((f(36) * map.scale.0) as i32, (f(40) * map.scale.1) as i32));
                     let size = user32::client_size(hwnd).unwrap_or((800, 600));
                     (x, y) = ((at.0 + d.0).clamp(0, size.0 - 1), (at.1 + d.1).clamp(0, size.1 - 1));
                 }
@@ -181,9 +181,10 @@ fn run_script() {
             (Some("shot"), _) => crate::d3d9::shot::request(),
             // These go through SDL's queue, like the real thing.
             (Some(what @ ("down" | "up")), _) => {
-                let ((_, k), down) = (sdl::event_scale(), what == "down");
+                let Some((_, map)) = sdl::first_map() else { return };
+                let (down, to) = (what == "down", map.to_host(at.0, at.1));
                 let mut e = [1, down as u8, 1, 0].to_vec();
-                for v in [at.0 as f32 / k.0, at.1 as f32 / k.1] { e.extend(v.to_ne_bytes()); }
+                for v in [to.0, to.1] { e.extend(v.to_ne_bytes()); }
                 sdl::push(if down { 0x401 } else { 0x402 }, &e);
             }
             (Some(what @ ("press" | "release")), &[k]) => {
