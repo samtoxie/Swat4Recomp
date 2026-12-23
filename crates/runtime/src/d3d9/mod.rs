@@ -38,6 +38,17 @@ struct State {
     /// (object, face, level) of locked images.
     images: HashMap<(u64, u32, u32), Image>,
 }
+impl State {
+    /// Drops the copies of locked memory kept for an object.
+    fn forget_contents(&mut self, host: u64) {
+        if let Some(b) = self.buffers.remove(&host) { free(b.mem); }
+        self.images.retain(|k, i| { let keep = k.0 != host; if !keep { free(i.mem); } keep });
+    }
+    fn forget(&mut self, host: u64) {
+        if let Some(p) = self.proxies.remove(&host) { free(p); }
+        self.forget_contents(host);
+    }
+}
 struct Buffer { mem: u32, size: u32, locks: Vec<(u64, u32, u32)> }
 struct Image { host: u64, mem: u32, row: usize, rows: usize, pitch: usize, slices: usize, slice_pitch: usize, readonly: bool }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -58,13 +69,21 @@ fn wrap(kind: usize, host: u64) -> u32 {
         match unsafe { vcall(host, index(BASETEXTURE, "GetType"), &[]) } { 4 => VOLUMETEXTURE, 5 => CUBETEXTURE, _ => TEXTURE }
     } else { kind };
     let vt = vtable(kind);
-    state(|s| *s.proxies.entry(host).or_insert_with(|| {
+    state(|s| {
+        if let Some(&p) = s.proxies.get(&host) {
+            if read::<u32>(p + 4) == kind as u32 { return p; }
+            // The old object died without us noticing: a texture takes its surfaces with it, and releasing
+            // a surface reports the texture's count. The address now belongs to something else.
+            if crate::loader::tracing() { eprintln!("[d3d9] stale {} proxy replaced by {}", INTERFACES[read::<u32>(p + 4) as usize].0, INTERFACES[kind].0); }
+            s.forget(host);
+        }
         let p = alloc(16, false);
         write(p, vt);
         write(p + 4, kind as u32);
         write(p + 8, host);
+        s.proxies.insert(host, p);
         p
-    }))
+    })
 }
 fn unwrap(p: u32) -> u64 { if p == 0 { 0 } else { read(p + 8) } }
 
@@ -258,9 +277,7 @@ unsafe fn invoke(c: &mut Cpu, kind: usize, m: usize, method: &Method, full: &[u3
         (_, "Release") => {
             let left = vcall(host, m, &[]);
             if left == 0 {
-                let (p, b) = state(|s| (s.proxies.remove(&host), s.buffers.remove(&host)));
-                if let Some(p) = p { free(p); }
-                if let Some(b) = b { free(b.mem); }
+                state(|s| s.forget(host));
             }
             return left;
         }
@@ -355,6 +372,8 @@ unsafe fn invoke(c: &mut Cpu, kind: usize, m: usize, method: &Method, full: &[u3
         };
     }
     let hr = vcall(host, m, &v[..method.args.len()]);
+    // A new object may sit where a dead one was, even one of the same kind.
+    if out_at != 0 && hr as i32 >= 0 && method.name.starts_with("Create") { state(|s| s.forget_contents(out)); }
     if out_at != 0 { write(out_at, if hr as i32 >= 0 { wrap(method.out.expect("typed out argument"), out) } else { 0 }); }
     hr
 }
