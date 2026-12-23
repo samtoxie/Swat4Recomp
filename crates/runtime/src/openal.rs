@@ -34,7 +34,7 @@ const FUNCS: &[(&str, &str, char)] = &[
 
 fn library() -> *mut c_void {
     static L: OnceLock<usize> = OnceLock::new();
-    *L.get_or_init(|| unsafe { libc::dlopen(c"libopenal.so.1".as_ptr(), libc::RTLD_NOW) } as usize) as *mut c_void
+    *L.get_or_init(|| crate::os::open_library(crate::os::OPENAL) as usize) as *mut c_void
 }
 pub fn available() -> bool { !library().is_null() }
 
@@ -43,7 +43,7 @@ fn table() -> &'static HashMap<&'static str, Entry> {
     static T: OnceLock<HashMap<&'static str, Entry>> = OnceLock::new();
     T.get_or_init(|| FUNCS.iter().filter_map(|&(n, args, ret)| {
         let s = CString::new(n).unwrap();
-        let f = unsafe { libc::dlsym(library(), s.as_ptr()) } as usize;
+        let f = crate::os::symbol(library(), &s) as usize;
         (f != 0).then_some((n, Entry { args, ret, f }))
     }).collect())
 }

@@ -1,7 +1,7 @@
 //! The part of kernel32 implemented so far. Anything missing stops with its name.
 use crate::guest::*;
 use super::{apis, put_text, set_error, text};
-use crate::loader;
+use crate::{loader, os};
 use abi::*;
 use std::collections::HashMap;
 use std::io::Write;
@@ -77,8 +77,7 @@ fn enter_cs(c: &mut Cpu, a: &[u32]) -> HostResult {
     let owner = atomic(a[0] + 12);
     if owner.load(Ordering::Relaxed) != me {
         while let Err(o) = owner.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
-            let t = libc::timespec { tv_sec: 0, tv_nsec: 1_000_000 };
-            unsafe { libc::syscall(libc::SYS_futex, owner.as_ptr(), libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, o, &t) };
+            os::wait_address(owner, o);
         }
     }
     write(a[0] + 8, read::<u32>(a[0] + 8) + 1);
@@ -90,7 +89,7 @@ fn leave_cs(_: &mut Cpu, a: &[u32]) -> HostResult {
     if n == 0 {
         let owner = atomic(a[0] + 12);
         owner.store(0, Ordering::Release);
-        unsafe { libc::syscall(libc::SYS_futex, owner.as_ptr(), libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, 1) };
+        os::wake_address(owner);
     }
     Ok(0)
 }
@@ -156,8 +155,7 @@ fn readable(a: u32, n: u32) -> bool {
     if a < 0x10000 { return false; }
     let first = a & !0xfff;
     let len = (a as u64 + n as u64 - first as u64).next_multiple_of(0x1000);
-    // msync reports ENOMEM for unmapped pages without touching them.
-    unsafe { libc::msync(first as usize as *mut _, len as usize, libc::MS_ASYNC) == 0 }
+    os::readable(first, len as usize)
 }
 
 /// MEMORY_BASIC_INFORMATION. The CRT uses this to validate exception tables, so
@@ -175,10 +173,7 @@ fn virtual_query(a: &[u32]) -> HostResult {
 }
 fn virtual_free(a: &[u32]) -> HostResult {
     let Some(size) = RESERVED.lock().unwrap().as_mut().and_then(|r| if a[2] & 0x8000 != 0 { r.remove(&a[0]) } else { Some(a[1]) }) else { return Ok(0) };
-    unsafe {
-        if a[2] & 0x8000 != 0 { libc::munmap(a[0] as usize as *mut _, size as usize); }
-        else { libc::madvise((a[0] & !0xfff) as usize as *mut _, size as usize, libc::MADV_DONTNEED); }
-    }
+    if a[2] & 0x8000 != 0 { os::unmap(a[0], size); } else { os::discard(a[0] & !0xfff, size); }
     Ok(1)
 }
 fn format_message(a: &[u32], wide: bool) -> HostResult {

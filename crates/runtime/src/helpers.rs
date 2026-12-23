@@ -15,7 +15,7 @@ pub fn install(c: &mut Cpu) {
 /// Menus are laid out for 4:3, so on wide screens that hides tab and button names. Give single
 /// lines half a box of room above and below: the centre, and so the text, stays where it was.
 /// SWAT4_LABEL_FIX=0 restores the original behaviour.
-unsafe extern "C" fn hook(_: *mut Cpu, _: u32, esp: u32, _: u32) -> u32 {
+unsafe extern "sysv64" fn hook(_: *mut Cpu, _: u32, esp: u32, _: u32) -> u32 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("SWAT4_LABEL_FIX").map_or(true, |v| v != "0")) { return 0; }
     let arg = |n: u32| esp + n * 4;
@@ -70,7 +70,7 @@ pub fn flush_guest() {
     if ONCE.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
     let Some(f) = crate::loader::guest_export("msvcr71.dll", "fflush") else { return };
     // A stuck CRT lock must not keep a failed process alive.
-    unsafe { libc::alarm(3); }
+    crate::os::exit_after(3);
     // A fresh context: the failing thread's state is evidence, not a place to run code.
     let _ = call(&mut new_cpu(), f, &[0]);
 }
@@ -81,7 +81,7 @@ pub fn die(c: &Cpu, what: &str) -> ! {
     std::process::exit(70)
 }
 
-pub unsafe extern "C" fn host_call(c: *mut Cpu, _: u32, _: u32, _: u32) -> u32 {
+pub unsafe extern "sysv64" fn host_call(c: *mut Cpu, _: u32, _: u32, _: u32) -> u32 {
     let c = &mut *c;
     let va = c.eip;
     record(va, c.r[ESP]);
@@ -104,19 +104,19 @@ pub unsafe extern "C" fn host_call(c: *mut Cpu, _: u32, _: u32, _: u32) -> u32 {
     }
 }
 
-unsafe extern "C" fn resolve(c: *mut Cpu, mut eip: u32, expected: u32, entry_esp: u32) -> u32 {
+unsafe extern "sysv64" fn resolve(c: *mut Cpu, mut eip: u32, expected: u32, entry_esp: u32) -> u32 {
     let c = &mut *c;
     // The guest frame that owns the current stack pointer runs the continuation.
     while eip != expected && c.r[ESP] < entry_esp { eip = enter(c, eip); }
     eip
 }
 
-unsafe extern "C" fn unimplemented(c: *mut Cpu, at: u32, _: u32, _: u32) -> u32 {
+unsafe extern "sysv64" fn unimplemented(c: *mut Cpu, at: u32, _: u32, _: u32) -> u32 {
     let b = bytes(at, 8);
     die(&*c, &format!("untranslated instruction at {} bytes {b:02x?}", crate::loader::describe(at)))
 }
 
-unsafe extern "C" fn cpuid(c: *mut Cpu, _: u32, _: u32, _: u32) -> u32 {
+unsafe extern "sysv64" fn cpuid(c: *mut Cpu, _: u32, _: u32, _: u32) -> u32 {
     let c = &mut *c;
     // A Pentium-class CPU without MMX/SSE/3DNow!: the game then uses its x87 paths.
     let (a, b, cx, d) = match c.r[EAX] {
@@ -127,14 +127,14 @@ unsafe extern "C" fn cpuid(c: *mut Cpu, _: u32, _: u32, _: u32) -> u32 {
     c.r[EAX] = a; c.r[EBX] = b; c.r[ECX] = cx; c.r[EDX] = d;
     0
 }
-unsafe extern "C" fn rdtsc(c: *mut Cpu, _: u32, _: u32, _: u32) -> u32 {
+unsafe extern "sysv64" fn rdtsc(c: *mut Cpu, _: u32, _: u32, _: u32) -> u32 {
     let t = std::arch::x86_64::_rdtsc();
     (*c).r[EAX] = t as u32;
     (*c).r[EDX] = (t >> 32) as u32;
     0
 }
 
-unsafe extern "C" fn string(c: *mut Cpu, op: u32, size: u32, rep: u32) -> u32 {
+unsafe extern "sysv64" fn string(c: *mut Cpu, op: u32, size: u32, rep: u32) -> u32 {
     let c = &mut *c;
     let (op, rep) = (StrOp::from_u32(op), Rep::from_u32(rep));
     let mut flags = c.eip;
@@ -206,7 +206,7 @@ fn scale(mut v: f64, mut n: i32) -> f64 {
     v * 2f64.powi(n)
 }
 
-unsafe extern "C" fn fpu(c: *mut Cpu, op: u32, addr: u32, _: u32) -> u32 {
+unsafe extern "sysv64" fn fpu(c: *mut Cpu, op: u32, addr: u32, _: u32) -> u32 {
     let c = &mut *c;
     const C0: u32 = 0x100; const C1: u32 = 0x200; const C2: u32 = 0x400; const C3: u32 = 0x4000;
     let top = c.top as usize;

@@ -1,23 +1,21 @@
 //! recomp <game System dir> <output dir> <module list file>
 //!
-//! Emits one shared library per game module plus `manifest.txt` with the load
+//! Emits one file of host code (see `abi::CodeHeader`) per game module plus `manifest.txt` with the load
 //! address each module was recompiled for.
 mod analysis;
 mod lift;
 
-use abi::HOOKS;
+use abi::{CodeHeader, CODE_MAGIC, HOOKS};
 use cranelift_codegen::ir::{types::*, *};
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
-use cranelift_codegen::{control::ControlPlane, Context};
+use cranelift_codegen::{binemit::Reloc, control::ControlPlane, Context, RelocTarget};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{DataDescription, FuncId, Linkage, Module, ModuleReloc};
-use cranelift_object::{ObjectBuilder, ObjectModule};
 use iced_x86::Mnemonic;
 use pe::Image;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 type Res<T> = Result<T, String>;
 
@@ -76,22 +74,30 @@ fn assign_bases(names: &[String], images: &mut [Image]) -> Res<()> {
 }
 
 fn isa() -> OwnedTargetIsa {
+    // Not "pic": that goes through a linker's address table. References inside a module are relative either way,
+    // so the code still runs anywhere; `finish` rejects anything else.
     let mut f = settings::builder();
-    for (k, v) in [("opt_level", "speed"), ("is_pic", "true"), ("enable_probestack", "false"), ("unwind_info", "false"), ("preserve_frame_pointers", "true"),
+    for (k, v) in [("opt_level", "speed"), ("is_pic", "false"), ("enable_probestack", "true"), ("probestack_strategy", "inline"), ("unwind_info", "false"), ("preserve_frame_pointers", "true"),
         ("enable_verifier", if std::env::var_os("RECOMP_VERIFY").is_some() { "true" } else { "false" })] {
         f.set(k, v).unwrap();
     }
-    cranelift_codegen::isa::lookup(target_lexicon::Triple::host()).unwrap().finish(settings::Flags::new(f)).unwrap()
+    // The same code runs on every system; see `abi::HelperFn`.
+    cranelift_codegen::isa::lookup("x86_64-unknown-linux-gnu".parse().unwrap()).unwrap().finish(settings::Flags::new(f)).unwrap()
 }
 
-type Compiled = (Vec<u8>, Vec<ModuleReloc>, u64);
+/// Code, calls to other functions as (offset, function index), alignment.
+type Compiled = (Vec<u8>, Vec<(u32, u32)>, usize);
 
 fn finish(ctx: &mut Context, isa: &OwnedTargetIsa, what: &str) -> Res<Compiled> {
-    let r = ctx.compile(&**isa, &mut ControlPlane::default()).map(|c| {
-        (c.code_buffer().to_vec(), c.buffer.relocs().to_vec(), c.buffer.min_alignment as u64)
-    }).map_err(|e| format!("{what}: {:?}", e.inner))?;
-    let relocs = r.1.iter().map(|x| ModuleReloc::from_mach_reloc(x, &ctx.func, FuncId::from_u32(0))).collect();
-    Ok((r.0, relocs, r.2))
+    let c = ctx.compile(&**isa, &mut ControlPlane::default()).map_err(|e| format!("{what}: {:?}", e.inner))?;
+    let (code, align) = (c.code_buffer().to_vec(), c.buffer.min_alignment as usize);
+    let relocs = c.buffer.relocs().to_vec();
+    let calls = relocs.iter().map(|r| match (&r.target, r.kind) {
+        (RelocTarget::ExternalName(ExternalName::User(n)), Reloc::X86CallPCRel4 | Reloc::X86PCRel4) if r.addend == -4 =>
+            Ok((r.offset, ctx.func.params.user_named_funcs()[*n].index)),
+        _ => Err(format!("{what}: unexpected relocation {r:?}")),
+    }).collect::<Res<_>>()?;
+    Ok((code, calls, align))
 }
 
 fn compile(name: &str, img: &Image, out: &Path) -> Res<Vec<(Mnemonic, u32)>> {
@@ -112,21 +118,10 @@ fn compile(name: &str, img: &Image, out: &Path) -> Res<Vec<(Mnemonic, u32)>> {
         },
     ).collect::<Res<Vec<_>>>()?;
 
-    let builder = ObjectBuilder::new(isa.clone(), name, cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?;
-    let mut m = ObjectModule::new(builder);
-    let err = |e: cranelift_module::ModuleError| e.to_string();
-    // Function ids must match lift::HOST_THUNK and `index + 1`.
-    let thunk = m.declare_function("host_thunk", Linkage::Local, &lift::guest_sig()).map_err(err)?;
-    assert_eq!(thunk.as_u32(), lift::HOST_THUNK);
-    let ids: Vec<FuncId> = entries.iter().map(|r| {
-        m.declare_function(&format!("f_{:08x}", img.base + r), Linkage::Local, &lift::guest_sig()).map_err(err)
-    }).collect::<Res<_>>()?;
-
     let mut missing = vec![];
-    for (id, ((code, relocs, align), mut miss)) in ids.iter().zip(results) {
-        m.define_function_bytes(*id, align.max(16), &code, &relocs).map_err(err)?;
-        missing.append(&mut miss);
-    }
+    // Function N of a call is `starts[N]`: lift::HOST_THUNK first, then the entries in order.
+    let mut parts: Vec<Compiled> = vec![];
+    for (c, mut miss) in results { parts.push(c); missing.append(&mut miss); }
     let mut ctx = Context::new();
     let mut fctx = FunctionBuilderContext::new();
     {   // Calls Helper::HostCall for anything the dispatch table does not know.
@@ -145,14 +140,13 @@ fn compile(name: &str, img: &Image, out: &Path) -> Res<Vec<(Mnemonic, u32)>> {
         b.seal_all_blocks();
         b.finalize(isa.frontend_config());
     }
-    let (c, r, al) = finish(&mut ctx, &isa, "host_thunk")?;
-    m.define_function_bytes(thunk, al, &c, &r).map_err(err)?;
+    assert_eq!(lift::HOST_THUNK, 0);
+    parts.insert(0, finish(&mut ctx, &isa, "host_thunk")?);
     ctx.clear();
     {   // C ABI entry point for the runtime: recomp_enter(cpu, host_fn) -> eip
         let mut sig = Signature::new(CallConv::SystemV);
         sig.params.extend([AbiParam::new(I64); 2]);
         sig.returns.push(AbiParam::new(I32));
-        let id = m.declare_function("recomp_enter", Linkage::Export, &sig).map_err(err)?;
         ctx.func.signature = sig;
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
         let k = b.create_block();
@@ -165,35 +159,36 @@ fn compile(name: &str, img: &Image, out: &Path) -> Res<Vec<(Mnemonic, u32)>> {
         b.ins().return_(&[r]);
         b.seal_all_blocks();
         b.finalize(isa.frontend_config());
-        let (c, r, al) = finish(&mut ctx, &isa, "recomp_enter")?;
-        m.define_function_bytes(id, al, &c, &r).map_err(err)?;
+        parts.push(finish(&mut ctx, &isa, "recomp_enter")?);
     }
 
-    let mut table = vec![0u8; entries.len() * 16];
-    let mut d = DataDescription::new();
-    for (k, r) in entries.iter().enumerate() {
-        table[k * 16..k * 16 + 8].copy_from_slice(&((img.base + r) as u64).to_le_bytes());
-        let f = m.declare_func_in_data(ids[k], &mut d);
-        d.write_function_addr(k as u32 * 16 + 8, f);
+    let mut code: Vec<u8> = vec![];
+    let mut starts = vec![];
+    for (c, _, align) in &parts {
+        code.resize(code.len().next_multiple_of((*align).max(16)), 0xcc);
+        starts.push(code.len() as u32);
+        code.extend_from_slice(c);
     }
-    d.define(table.into_boxed_slice());
-    d.set_align(16);
-    let id = m.declare_data("RECOMP_FUNCS", Linkage::Export, true, false).map_err(err)?;
-    m.define_data(id, &d).map_err(err)?;
-    let mut d = DataDescription::new();
-    d.define((entries.len() as u64).to_le_bytes().into());
-    d.set_align(8);
-    let id = m.declare_data("RECOMP_COUNT", Linkage::Export, false, false).map_err(err)?;
-    m.define_data(id, &d).map_err(err)?;
-
-    let obj: PathBuf = out.join(format!("{name}.o"));
-    std::fs::write(&obj, m.finish().emit().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let so = out.join(format!("{name}.so"));
-    let st = std::process::Command::new("cc").args(["-shared", "-nostdlib", "-Wl,-z,noexecstack", "-o"]).arg(&so).arg(&obj)
-        .status().map_err(|e| format!("cc: {e}"))?;
-    if !st.success() { return Err(format!("linking {name} failed")); }
-    std::fs::remove_file(&obj).map_err(|e| e.to_string())?;
+    for ((_, calls, _), &start) in parts.iter().zip(&starts) {
+        for &(at, to) in calls {
+            let at = start + at;
+            let rel = starts[to as usize].wrapping_sub(at + 4);
+            code[at as usize..at as usize + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+    }
+    let h = CodeHeader { magic: CODE_MAGIC, count: entries.len() as u32, enter: *starts.last().unwrap(), size: code.len() as u64 };
+    let mut file = h.magic.to_vec();
+    file.extend(h.count.to_le_bytes());
+    file.extend(h.enter.to_le_bytes());
+    file.extend(h.size.to_le_bytes());
+    for (r, at) in entries.iter().zip(&starts[1..]) { file.extend((img.base + r).to_le_bytes()); file.extend(at.to_le_bytes()); }
+    file.resize(abi::code_start(entries.len()), 0);
+    file.extend(code);
+    // A running game keeps the old file mapped, so replace it instead of writing into it.
+    let to = out.join(abi::code_file(name));
+    let new = out.join(format!("{name}.new"));
+    std::fs::write(&new, &file).and_then(|_| std::fs::rename(&new, &to)).map_err(|e| format!("{}: {e}", to.display()))?;
     println!("{name:<30} base {:08x}  {:>6} functions  {:>5} KiB", img.base, entries.len(),
-        std::fs::metadata(&so).map(|m| m.len() / 1024).unwrap_or(0));
+        file.len() / 1024);
     Ok(missing)
 }

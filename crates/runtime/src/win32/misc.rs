@@ -47,8 +47,10 @@ fn name_into(s: &str, buf: u32, size: u32, wide: bool) -> HostResult {
     Ok(1)
 }
 fn random(at: u32, n: u32) -> u32 {
-    let b = unsafe { libc::getrandom(at as usize as *mut _, n as usize, 0) };
-    (b == n as isize) as u32
+    let mut b = vec![0; n as usize];
+    let ok = crate::os::random(&mut b);
+    if ok { put_bytes(at, &b); }
+    ok as u32
 }
 
 macro_rules! table { ($id:ident; $($dll:literal $name:literal ($n:literal) $f:expr;)*) => { pub static $id: &[super::Api] = &[$(($dll, $name, $n, $f)),*]; }; }

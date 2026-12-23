@@ -1,4 +1,5 @@
 //! Guest memory, heap, threads and calls into recompiled code.
+use crate::os;
 use abi::*;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -8,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 pub struct Unwind(pub u32);
 pub type HostResult = Result<u32, Unwind>;
 
-pub type EnterFn = unsafe extern "C" fn(*mut Cpu, *const u8) -> u32;
+pub type EnterFn = unsafe extern "sysv64" fn(*mut Cpu, *const u8) -> u32;
 pub static ENTER: OnceLock<EnterFn> = OnceLock::new();
 
 /// Return address used for calls made by the runtime. Never mapped.
@@ -30,31 +31,10 @@ pub fn wstr(a: u32) -> String {
     String::from_utf16_lossy(&v)
 }
 
-/// Maps anonymous guest memory; `at` of 0 lets the runtime choose.
-pub fn map(at: u32, size: u32) -> Option<u32> {
-    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE
-        | if at != 0 { libc::MAP_FIXED_NOREPLACE } else { libc::MAP_32BIT };
-    let p = unsafe { libc::mmap(at as usize as *mut _, size as usize, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
-    if p == libc::MAP_FAILED { return None; }
-    if at != 0 && p as usize != at as usize {
-        unsafe { libc::munmap(p, size as usize) };
-        return None;
-    }
-    Some(p as usize as u32)
-}
-
+/// Maps zeroed guest memory; `at` of 0 lets the runtime choose.
+pub fn map(at: u32, size: u32) -> Option<u32> { if at == 0 { os::map_low(size, false) } else { os::map_at(at as u64, size as u64).then_some(at) } }
 /// Like `map`, with the 64 KiB alignment VirtualAlloc guarantees.
-pub fn map_aligned(size: u32) -> Option<u32> {
-    let raw = map(0, size.checked_add(0x10000)?)?;
-    let p = (raw + 0xffff) & !0xffff;
-    // Trim the slack on both sides.
-    unsafe {
-        if p > raw { libc::munmap(raw as usize as *mut _, (p - raw) as usize); }
-        let tail = raw + 0x10000 - p;
-        if tail > 0 { libc::munmap((p + size) as usize as *mut _, tail as usize); }
-    }
-    Some(p)
-}
+pub fn map_aligned(size: u32) -> Option<u32> { os::map_low(size, true) }
 
 // ---- heap: power-of-two-ish size classes with a host-side size table ----
 #[derive(Default)]
@@ -87,7 +67,7 @@ pub fn free(p: u32) -> bool {
     let mut g = HEAP.lock().unwrap();
     let Some(h) = g.as_mut() else { return false };
     let Some((_, class)) = h.live.remove(&p) else { return false };
-    if class >= 1 << 20 { unsafe { libc::munmap(p as usize as *mut _, class as usize); } } else { h.free.entry(class).or_default().push(p); }
+    if class >= 1 << 20 { os::unmap(p, class); } else { h.free.entry(class).or_default().push(p); }
     true
 }
 pub fn realloc(p: u32, size: u32, zero: bool) -> u32 {
@@ -123,7 +103,8 @@ pub fn new_cpu() -> Box<Cpu> {
 /// Unmaps a finished thread's stack and TEB.
 pub fn release_cpu(c: &Cpu) {
     let base: u32 = read(c.fs_base + 8);
-    unsafe { libc::munmap(base as usize as *mut _, STACK as usize); libc::munmap(c.fs_base as usize as *mut _, 0x2000); }
+    os::unmap(base, STACK);
+    os::unmap(c.fs_base, 0x2000);
 }
 
 pub fn host_code(va: u32) -> *const u8 {

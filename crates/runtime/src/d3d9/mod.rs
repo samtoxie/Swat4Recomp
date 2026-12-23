@@ -11,7 +11,7 @@ use crate::helpers::die;
 use crate::sdl;
 use abi::*;
 use std::collections::HashMap;
-use std::ffi::{c_void, CString};
+use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use table::*;
 
@@ -96,13 +96,9 @@ pub fn create(c: &mut Cpu, version: u32) -> HostResult {
         sdl::init()?;
         let mut names = vec![];
         if let Some(p) = std::env::var_os("SWAT4_DXVK") { names.push(p.to_string_lossy().into_owned()); }
-        names.push(crate::loader::process().dxvk.to_string_lossy().into_owned());
-        names.push("libdxvk_d3d9.so.0".into());
+        for n in crate::os::D3D9 { names.push(if n.starts_with("..") { crate::loader::process().build.join(n).to_string_lossy().into_owned() } else { n.into() }); }
         for n in &names {
-            let s = CString::new(n.as_str()).unwrap();
-            let h = libc::dlopen(s.as_ptr(), libc::RTLD_NOW);
-            if h.is_null() { continue; }
-            let f = libc::dlsym(h, c"Direct3DCreate9".as_ptr());
+            let f = crate::os::symbol(crate::os::open_library(n), c"Direct3DCreate9");
             if !f.is_null() { return Ok(std::mem::transmute::<*mut c_void, Create>(f)); }
         }
         Err(format!("DXVK not found (tried {names:?}); run ./build-dxvk.sh"))

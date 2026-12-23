@@ -17,7 +17,8 @@ pub const EBP: usize = 5;
 pub const ESI: usize = 6;
 pub const EDI: usize = 7;
 
-pub type HelperFn = unsafe extern "C" fn(*mut Cpu, u32, u32, u32) -> u32;
+/// Recompiled code uses the System V convention on every system, so it is the same everywhere.
+pub type HelperFn = unsafe extern "sysv64" fn(*mut Cpu, u32, u32, u32) -> u32;
 
 #[repr(C)]
 pub struct Cpu {
@@ -102,9 +103,20 @@ pub const ZF: u32 = 0x40;
 pub const SF: u32 = 0x80;
 pub const OF: u32 = 0x800;
 
-/// One row of the table exported by the recompiled library as `RECOMP_FUNCS`.
+/// Recompiled module file: this header, `count` pairs of (guest VA, offset in the code) as u32, then,
+/// from a multiple of `CODE_ALIGN`, `size` bytes of position independent code. All numbers little endian.
+pub const CODE_MAGIC: [u8; 8] = *b"SWATRC01";
+pub const CODE_ALIGN: usize = 0x10000;
 #[repr(C)]
-pub struct FuncEntry {
-    pub va: u64,
-    pub host: *const u8,
+#[derive(Clone, Copy)]
+pub struct CodeHeader {
+    pub magic: [u8; 8],
+    pub count: u32,
+    /// Offset in the code of `recomp_enter(cpu, host code) -> eip`.
+    pub enter: u32,
+    pub size: u64,
 }
+/// Where the code starts in a file with `count` functions.
+pub fn code_start(count: usize) -> usize { (std::mem::size_of::<CodeHeader>() + count * 8).next_multiple_of(CODE_ALIGN) }
+/// File name of a recompiled module.
+pub fn code_file(module: &str) -> String { format!("{module}.code") }

@@ -23,11 +23,7 @@ pub fn init(image_dir: &Path) -> Result<String, String> {
     let base = content.parent().ok_or("image directory has no grandparent")?.to_path_buf();
     let over = match std::env::var_os("SWAT4_DATA") {
         Some(p) => PathBuf::from(p),
-        None => match (std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME")) {
-            (Some(x), _) => PathBuf::from(x).join("swatrecomp"),
-            (_, Some(h)) => PathBuf::from(h).join(".local/share/swatrecomp"),
-            _ => return Err("set SWAT4_DATA to a writable directory".into()),
-        },
+        None => crate::os::data_dir().ok_or("set SWAT4_DATA to a writable directory")?,
     };
     fs::create_dir_all(&over).map_err(|e| format!("{}: {e}", over.display()))?;
     let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
@@ -114,10 +110,7 @@ fn writable(p: &str, copy: bool) -> Result<PathBuf, u32> {
     if copy && !exists { if let Some(o) = old.filter(|o| o.is_file()) {
         fs::copy(&o, &to).map_err(|_| 5u32)?;
         // Installed files are often read-only; the overlay copy must not be.
-        let _ = OpenOptions::new().append(true).open(&to).is_err().then(|| {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&to, fs::Permissions::from_mode(0o644))
-        });
+        if OpenOptions::new().append(true).open(&to).is_err() { crate::os::make_writable(&to); }
     } }
     if let Some(w) = whiteout(&parts) { let (w, ok) = follow(&f.over, &w); if ok { let _ = fs::remove_file(w); } }
     changed();
@@ -155,9 +148,7 @@ fn adjusted(path: &Path, f: File) -> std::io::Result<File> {
     let client = crate::loader::process().modules.iter().any(|m| m.name.eq_ignore_ascii_case("Swat4X.exe"));
     if !client || !path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SwatGame.int")) { return Ok(f); }
     let Some(new) = crate::d3d9::menu_resolutions(&fs::read(path)?) else { return Ok(f) };
-    use std::os::fd::FromRawFd;
-    // SAFETY: a new descriptor that nothing else owns.
-    let mut m = match unsafe { libc::memfd_create(c"SwatGame.int".as_ptr(), libc::MFD_CLOEXEC) } { -1 => return Ok(f), fd => unsafe { File::from_raw_fd(fd) } };
+    let Ok(mut m) = crate::os::memory_file() else { return Ok(f) };
     m.write_all(&new)?;
     m.rewind()?;
     Ok(m)

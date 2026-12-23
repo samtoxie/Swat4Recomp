@@ -1,9 +1,10 @@
 //! Loads images at their recompiled addresses and links imports.
 use crate::guest::*;
+use crate::os;
 use abi::*;
 use pe::{ExportTarget, Image, ImportName};
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -26,8 +27,8 @@ pub struct Process {
     pub command_line: String,
     /// Guest path of the executable's directory.
     pub guest_dir: String,
-    /// Where build-dxvk.sh leaves its library.
-    pub dxvk: std::path::PathBuf,
+    /// Directory of the recompiled code.
+    pub build: std::path::PathBuf,
 }
 static PROCESS: OnceLock<Process> = OnceLock::new();
 const MAX_HOST: usize = 4096;
@@ -35,6 +36,7 @@ const MAX_HOST: usize = 4096;
 static HOST: [OnceLock<HostImport>; MAX_HOST] = [const { OnceLock::new() }; MAX_HOST];
 static HOST_INDEX: Mutex<Option<HashMap<(String, String), u32>>> = Mutex::new(None);
 
+pub fn loaded() -> bool { PROCESS.get().is_some() }
 pub fn process() -> &'static Process { PROCESS.get().expect("process not loaded") }
 pub fn tracing() -> bool { static T: OnceLock<bool> = OnceLock::new(); *T.get_or_init(|| std::env::var("SWAT4_TRACE").is_ok_and(|v| v != "sound")) }
 /// SWAT4_TRACE=sound: only file opens and OpenAL calls.
@@ -103,27 +105,32 @@ pub fn host_proc(dll: &str, name: &str) -> u32 {
     if crate::win32::find(dll, name).is_some() { host_address(dll, name) } else { 0 }
 }
 
-unsafe fn attach(so: &Path) -> Result<(), String> {
-    let e = |w: &str| format!("{}: {w}: {}", so.display(), std::ffi::CStr::from_ptr(libc::dlerror()).to_string_lossy());
-    // dlopen needs a path with a slash to not search the library path.
-    let path = so.canonicalize().map_err(|e| format!("{}: {e}", so.display()))?;
-    let c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
-    let h = libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-    if h.is_null() { return Err(e("dlopen")); }
-    let sym = |n: &std::ffi::CStr| { let p = libc::dlsym(h, n.as_ptr()); if p.is_null() { Err(e("dlsym")) } else { Ok(p) } };
-    let count = *(sym(c"RECOMP_COUNT")? as *const u64) as usize;
-    for f in std::slice::from_raw_parts(sym(c"RECOMP_FUNCS")? as *const FuncEntry, count) {
-        *((DISPATCH_TABLE + f.va * 8) as *mut *const u8) = f.host;
+/// Maps a module's recompiled code and enters its functions in the dispatch table.
+fn attach(path: &Path) -> Result<(), String> {
+    let e = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut f = std::fs::File::open(path).map_err(e)?;
+    let mut h = [0u8; std::mem::size_of::<CodeHeader>()];
+    f.read_exact(&mut h).map_err(e)?;
+    // SAFETY: plain numbers, any bytes will do.
+    let h: CodeHeader = unsafe { std::ptr::read_unaligned(h.as_ptr() as *const _) };
+    if h.magic != CODE_MAGIC { return Err(format!("{}: made by another version, run recomp again", path.display())); }
+    let mut table = vec![0u8; h.count as usize * 8];
+    f.read_exact(&mut table).map_err(e)?;
+    let start = code_start(h.count as usize) as u64;
+    if f.metadata().map_err(e)?.len() < start + h.size { return Err(format!("{}: incomplete, run recomp again", path.display())); }
+    let code = os::map_code(&f, start, h.size as usize).map_err(e)?;
+    for r in table.chunks_exact(8) {
+        let n = |k: usize| u32::from_le_bytes(r[k..k + 4].try_into().unwrap()) as u64;
+        // SAFETY: the table covers every 32-bit address, and offsets are the recompiler's.
+        unsafe { *((DISPATCH_TABLE + n(0) * 8) as *mut *const u8) = code.add(n(4) as usize); }
     }
-    let _ = ENTER.set(std::mem::transmute::<*mut libc::c_void, EnterFn>(sym(c"recomp_enter")?));
+    let _ = ENTER.set(unsafe { std::mem::transmute::<*const u8, EnterFn>(code.add(h.enter as usize)) });
     Ok(())
 }
 
 pub fn boot(dir: &Path, build: &Path, args: &[String]) -> Result<(), String> {
     let guest_dir = crate::win32::files::init(dir)?;
-    let table = unsafe { libc::mmap(DISPATCH_TABLE as *mut _, 8 << 32, libc::PROT_READ | libc::PROT_WRITE,
-        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE, -1, 0) };
-    if table as u64 != DISPATCH_TABLE { return Err("cannot reserve the dispatch table".into()); }
+    if !os::reserve_table() { return Err("cannot reserve the dispatch table".into()); }
 
     let manifest = std::fs::read_to_string(build.join("manifest.txt")).map_err(|e| format!("manifest.txt: {e} (run recomp first)"))?;
     let mut modules = vec![];
@@ -136,14 +143,14 @@ pub fn boot(dir: &Path, build: &Path, args: &[String]) -> Result<(), String> {
         let size = (image.mem.len() as u32 + 0xfff) & !0xfff;
         map(base, size).ok_or_else(|| format!("{name}: address {base:08x} is not free"))?;
         put_bytes(base, &image.mem);
-        unsafe { attach(&build.join(format!("{name}.so")))?; }
+        attach(&build.join(code_file(name)))?;
         let by_name = image.exports.iter().enumerate().filter_map(|(k, e)| e.name.clone().map(|n| (n, k))).collect();
         modules.push(Module { name: name.into(), base, image, by_name, started: AtomicBool::new(false) });
     }
     let exe = modules.first().ok_or("empty manifest")?.name.clone();
     let mut command_line = format!("\"{guest_dir}\\{exe}\"");
     for a in args { command_line += " "; command_line += a; }
-    let p = Process { modules, command_line, guest_dir, dxvk: build.join("../dxvk/lib/libdxvk_d3d9.so.0") };
+    let p = Process { modules, command_line, guest_dir, build: build.into() };
 
     for m in &p.modules {
         for i in &m.image.imports {
@@ -186,55 +193,20 @@ pub fn set_fault_cpu(c: &mut Cpu) { FAULT_CPU.set(c); }
 
 pub fn install_fault_handler(c: &mut Cpu) {
     set_fault_cpu(c);
-    unsafe extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
-        libc::signal(sig, libc::SIG_DFL);
-        let u = &*(ctx as *const libc::ucontext_t);
-        let rip = u.uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
-        eprintln!("\nfatal: signal {sig} accessing {:p}, host pc {rip:x} in {}", (*info).si_addr(), containing(rip));
-        // Registers are as of the last call boundary.
-        let c = FAULT_CPU.get();
-        if !c.is_null() { crate::helpers::dump(&*c); }
-        libc::_exit(71);
-    }
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_fault as unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) as usize;
-        sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-        for s in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE] { libc::sigaction(s, &sa, std::ptr::null_mut()); }
-        sa.sa_sigaction = on_where as unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) as usize;
-        libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
-        if MAIN_THREAD.swap(libc::pthread_self() as u64, Ordering::SeqCst) == 0 { crate::prof::start(libc::pthread_self()); }
-    }
+    os::install_fault_handler();
 }
-/// SIGTERM/SIGINT: say where the main guest thread is, flush its files, exit.
-/// Must run before any other thread starts, so they inherit the signal mask.
-pub fn watch_signals() {
-    unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigaddset(&mut set, libc::SIGTERM);
-        libc::sigaddset(&mut set, libc::SIGINT);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-        std::thread::spawn(move || {
-            let mut sig = 0;
-            libc::sigwait(&set, &mut sig);
-            crate::prof::report();
-            eprintln!("\nstopped by signal {sig}");
-            let t = MAIN_THREAD.load(Ordering::SeqCst);
-            if t != 0 && PROCESS.get().is_some() {
-                libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                crate::helpers::flush_guest();
-            }
-            libc::_exit(128 + sig);
-        });
-    }
-}
-static MAIN_THREAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-unsafe extern "C" fn on_where(_: i32, _: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
-    let u = &*(ctx as *const libc::ucontext_t);
-    eprintln!("main guest thread in {}", containing(u.uc_mcontext.gregs[libc::REG_RIP as usize] as u64));
+/// Describes a host fault on this thread; the caller ends the process.
+pub fn report_fault(what: &str, address: u64, pc: u64) {
+    eprintln!("\nfatal: {what} accessing {address:#x}, host pc {pc:x} in {}", containing(pc));
+    // Registers are as of the last call boundary.
     let c = FAULT_CPU.get();
-    if !c.is_null() { crate::helpers::dump(&*c); }
+    if !c.is_null() { crate::helpers::dump(unsafe { &*c }); }
+}
+/// Describes where the main guest thread is. Its registers are only known on that thread itself.
+pub fn report_where(pc: u64, own: bool) {
+    eprintln!("main guest thread in {}", containing(pc));
+    let c = FAULT_CPU.get();
+    if own && !c.is_null() { crate::helpers::dump(unsafe { &*c }); }
 }
 
 /// Guest function whose host code is closest below `pc`.

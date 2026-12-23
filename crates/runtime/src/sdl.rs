@@ -39,9 +39,9 @@ fn setting(name: &str) -> bool { std::env::var(name).is_ok_and(|v| !v.is_empty()
 
 pub fn init() -> Result<(), String> {
     API.get_or_init(|| unsafe {
-        let h = libc::dlopen(c"libSDL3.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
-        if h.is_null() { return Err("libSDL3.so.0 not found".into()); }
-        let sym = |n: &CStr| { let p = libc::dlsym(h, n.as_ptr()); if p.is_null() { Err(format!("SDL3 lacks {n:?}")) } else { Ok(p) } };
+        let h = crate::os::open_library(crate::os::SDL);
+        if h.is_null() { return Err(format!("{} not found", crate::os::SDL)); }
+        let sym = |n: &CStr| { let p = crate::os::symbol(h, n); if p.is_null() { Err(format!("SDL3 lacks {n:?}")) } else { Ok(p) } };
         macro_rules! f { ($n:literal) => { std::mem::transmute::<*mut c_void, _>(sym($n)?) } }
         let init: unsafe extern "C" fn(u32) -> bool = f!(c"SDL_Init");
         let a = Api { create: f!(c"SDL_CreateWindow"), set_size: f!(c"SDL_SetWindowSize"), set_full: f!(c"SDL_SetWindowFullscreen"), error: f!(c"SDL_GetError"),
